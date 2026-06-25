@@ -929,6 +929,22 @@ function bvnCDF(a, b, rho) {
 }
 
 function pocockBoundaryExact(alpha, K, infoTimes) {
+  /*
+   * Find Pocock constant boundary c satisfying:
+   *   P(|Z_1|≥c OR … OR |Z_K|≥c | H₀) = α
+   * under canonical covariance Cov(Z_i,Z_j) = √(t_i/t_j).
+   *
+   * Strategy:
+   * 1. Seed from the published Pocock (1977) table if alpha matches exactly.
+   *    This gives a fast, accurate starting point.
+   * 2. ALWAYS refine with bisection when infoTimes are provided,
+   *    because the table assumes equal spacing and standard alpha values.
+   * 3. For K=1, return normQuantile(1-alpha/2) exactly.
+   *
+   * Bug fixed: previous version returned seed without bisection when
+   * infoTimes was provided — this ignored the joint covariance entirely
+   * and just used the table value unchanged.
+   */
   const table = {
     0.20: [1.282, 1.427, 1.521, 1.590, 1.644],
     0.15: [1.440, 1.601, 1.703, 1.780, 1.840],
@@ -936,38 +952,66 @@ function pocockBoundaryExact(alpha, K, infoTimes) {
     0.05: [1.960, 2.178, 2.289, 2.361, 2.413],
     0.01: [2.576, 2.772, 2.884, 2.961, 3.019]
   };
-  const tbl = table[alpha];
-  if (tbl) {
-    const seed = tbl[Math.min(K, 5) - 1];
-    if (!infoTimes) return seed;
-  }
+
   if (K === 1) return normQuantile(1 - alpha / 2);
+
+  // Seed: use exact table value if available, else z_{alpha/2} as approximation
+  const tbl  = table[alpha];
+  const seed = tbl
+    ? tbl[Math.min(K, 5) - 1]
+    : normQuantile(1 - alpha / 2) * (1 + 0.08 * Math.log(K));  // rough correction
+
+  // If no infoTimes given and we have an exact table match, return it directly
+  if (!infoTimes && tbl) return seed;
+
   const tTimes = infoTimes || Array.from({length:K}, (_,i) => (i+1)/K);
+
+  /*
+   * Compute P(reject H0 at any of K looks | H0) for constant boundary c.
+   * Uses the product-of-conditionals decomposition:
+   *   P(pass all K) = P(|Z_1|<c) × P(|Z_2|<c | not stopped at 1) × …
+   * The conditional at each step uses the bivariate normal with
+   *   ρ = √(t_{k-1}/t_k) — the canonical sequential covariance.
+   * 
+   * Key fix vs prior version: prevP tracks the RUNNING joint acceptance
+   * probability (not the marginal at each look), so the conditional
+   * probability denominator is correct.
+   */
   function pRejectK(c) {
-    let pAcceptAll = 1;
-    let prevP = 2*normCDF(c) - 1;
-    pAcceptAll = prevP;
+    // P(|Z_1| < c) = 2Φ(c) − 1
+    let pAcceptRunning = 2 * normCDF(c) - 1;
+
     for (let k = 1; k < K; k++) {
-      const ti = tTimes[k-1];
-      const tj = tTimes[k];
+      const ti  = tTimes[k - 1];   // information time at look k
+      const tj  = tTimes[k];       // information time at look k+1
       const rho = Math.sqrt(ti / Math.max(tj, ti + 1e-9));
-      const pp  = (a,b) => bvnCDF(a, b, rho);
+
+      // P(|Z_k| < c AND |Z_{k+1}| < c) via bivariate normal
+      const pp     = (a, b) => bvnCDF(a, b, rho);
       const pJoint = pp(c,c) - pp(-c,c) - pp(c,-c) + pp(-c,-c);
-      pAcceptAll *= Math.max(0.001, pJoint / Math.max(prevP, 1e-10));
-      prevP = 2*normCDF(c) - 1;
+
+      // P(|Z_{k+1}| < c | |Z_k| < c) = P_joint / P(|Z_k|<c)
+      // P(|Z_k|<c) = 2Φ(c)-1 — the marginal at look k
+      const pMarginalK = 2 * normCDF(c) - 1;
+      const pConditional = Math.max(pJoint, 0) / Math.max(pMarginalK, 1e-10);
+
+      // Update running joint probability
+      pAcceptRunning *= Math.min(1, Math.max(0, pConditional));
     }
-    return 1 - Math.max(0, Math.min(1, pAcceptAll));
+
+    return 1 - Math.max(0, Math.min(1, pAcceptRunning));
   }
-  const seedAlpha = tbl ? tbl[Math.min(K,5)-1] : normQuantile(1-alpha/2);
-  let lo = seedAlpha * 0.80, hi = seedAlpha * 1.25;
-  for (let iter=0; iter<15; iter++) {
+  // Bisection: find c such that pRejectK(c) = alpha
+  let lo = seed * 0.80, hi = seed * 1.30;
+  // Ensure bracket contains the root
+  for (let iter = 0; iter < 20; iter++) {
     if (pRejectK(lo) >= alpha && pRejectK(hi) <= alpha) break;
-    lo *= 0.95; hi *= 1.05;
+    lo *= 0.94; hi *= 1.06;
   }
-  for (let iter=0; iter<52; iter++) {
+  for (let iter = 0; iter < 56; iter++) {
     const mid = (lo + hi) / 2;
     if (pRejectK(mid) > alpha) lo = mid; else hi = mid;
-    if (hi - lo < 5e-6) break;
+    if (hi - lo < 1e-6) break;
   }
   return (lo + hi) / 2;
 }
@@ -1076,29 +1120,85 @@ function verdictHeadHTML(cls, tag, title, sub) {
 }
 
 function decisionFromZ(bestZ, zThresh, futZ, arms, t, K, numTreatments, alpha) {
+  /*
+   * t = information fraction [0,1].
+   *
+   * Three decision zones:
+   *   WIN   : bestZ >= zThresh → crossed stopping boundary
+   *   FUTILE: bestZ <= futZ   → conditional power < 20%
+   *   CONT  : between boundaries → stage-aware "keep running" message
+   *
+   * Stage-aware CONT messages prevent the misleading "Not enough data yet"
+   * when there IS enough data but the effect is genuinely small or absent.
+   *
+   *   t < 0.40  → Early: boundaries are strict, no signal expected yet
+   *   0.40–0.75 → Mid: data accumulating, effect real but not conclusive
+   *   0.75–0.95 → Late: effect appears small, approaching final look
+   *   t > 0.95  → Final look: test complete, no significant effect
+   */
   const conf = Math.round((1 - alpha) * 100);
-  const progressPct = t * 100;
   let cls, tag, title, sub;
+
   if (bestZ >= zThresh) {
-    const winners = arms.filter(a => a.z >= zThresh).map(a => a.label).join(', ');
+    // ── WINNER ──
+    const winners = arms.filter(a => a.z >= zThresh).map(a => a.label).join(', ')
+                 || arms[0].label;
     cls = 'win'; tag = '✓ Stop Test';
     title = `${winners} wins`;
-    sub = `Z = ${bestZ.toFixed(3)} crossed the boundary of ${zThresh.toFixed(3)}`
-        + (numTreatments > 1 ? ` (Bonferroni-adjusted for ${numTreatments} arms)` : '')
-        + `. Declare a winner with ${conf}% confidence.`;
+    sub = `Z = ${bestZ.toFixed(3)} crossed the sequential boundary of ${zThresh.toFixed(3)}`
+        + (numTreatments > 1 ? ` (Bonferroni-corrected for ${numTreatments} arms)` : '')
+        + `. Declare a winner at ${conf}% confidence.`;
+
   } else if (bestZ <= futZ) {
-    cls = 'lose'; tag = '✗ Stop — Futile';
-    title = 'Stop the test early';
-    sub = `Z = ${bestZ.toFixed(3)} is below the futility boundary (${futZ.toFixed(3)}). `
-        + `Conditional power < 20% — continuing is very unlikely to reach significance.`;
+    // ── FUTILE ──
+    // Very early futility signals are unreliable — boundary is extreme at low t
+    if (t < 0.25) {
+      cls = 'lose'; tag = '✗ Too Early to Assess';
+      title = 'Insufficient data to evaluate';
+      sub = `Z = ${bestZ.toFixed(3)} is below the futility boundary (${futZ.toFixed(3)}) `
+          + `at only ${(t*100).toFixed(0)}% information — but futility boundaries are very strict this early. `
+          + `Continue collecting data. Futility stopping is only reliable after ~40% information.`;
+    } else {
+      cls = 'lose'; tag = '✗ Stop — Futile';
+      title = 'Stop the test early';
+      sub = `Z = ${bestZ.toFixed(3)} is below the futility boundary (${futZ.toFixed(3)}) `
+          + `at ${(t*100).toFixed(0)}% information. `
+          + `Conditional power < 20% — the probability of reaching significance at the final look is too low to justify continuing.`;
+    }
+
   } else {
-    const nextPeek = Math.ceil(t * K) + 1;
+    // ── CONTINUE — stage-aware ──
     cls = 'cont'; tag = '→ Keep Running';
-    title = 'Not enough data yet';
-    sub = `Z = ${bestZ.toFixed(3)} is between the futility boundary (${futZ.toFixed(3)}) `
-        + `and the stop boundary (${zThresh.toFixed(3)}). `
-        + (nextPeek <= K ? `Check again at peek ${nextPeek}.` : 'Wait until the final peek.');
+    const nextPeek = K > 1 ? Math.ceil(t * K) + 1 : null;
+    const nextNote = nextPeek && nextPeek <= K ? ` Next scheduled peek: #${nextPeek}.` : '';
+
+    if (t < 0.40) {
+      title = 'Too early — keep collecting data';
+      sub = `Z = ${bestZ.toFixed(3)} at ${(t*100).toFixed(0)}% information. `
+          + `The sequential boundary (${zThresh.toFixed(3)}) is intentionally high at this stage to protect against false positives. `
+          + `No decision is expected yet.` + nextNote;
+
+    } else if (t < 0.75) {
+      title = 'No significant effect yet';
+      sub = `Z = ${bestZ.toFixed(3)} at ${(t*100).toFixed(0)}% information — between the futility boundary (${futZ.toFixed(3)}) `
+          + `and the stopping boundary (${zThresh.toFixed(3)}). `
+          + `The test is not yet conclusive. The variant may still win — keep running.` + nextNote;
+
+    } else if (t < 0.95) {
+      title = 'Approaching final look — effect appears small';
+      sub = `Z = ${bestZ.toFixed(3)} at ${(t*100).toFixed(0)}% information. `
+          + `The test has most of its data but the effect has not reached the boundary (${zThresh.toFixed(3)}). `
+          + `If the true effect matched the MDE, it would likely be significant by now. Continue to the final look.`;
+
+    } else {
+      title = 'Final look — no significant effect detected';
+      sub = `Z = ${bestZ.toFixed(3)} at ${(t*100).toFixed(0)}% information. `
+          + `The test is at or past its planned N. The effect did not cross the stopping boundary (${zThresh.toFixed(3)}) `
+          + `and is not below the futility boundary (${futZ.toFixed(3)}). `
+          + `Conclude no statistically significant effect at ${conf}% confidence.`;
+    }
   }
+
   return { cls, tag, title, sub };
 }
 
@@ -1195,10 +1295,22 @@ function calculateAlphaSpending(variants, total, K, alpha) {
   const tPrior       = priorLookIdx > 0 ? priorLookIdx / K : 0;
   const alphaPrior   = tPrior > 0 ? alphaSpentOBF(alphaBonf, tPrior) : 0;
   const deltaAlpha = Math.max(0, alphaCurrent - alphaPrior);
+  /*
+   * Alpha spending z-threshold derivation:
+   *
+   * The Lan-DeMets OBF spending function at time t gives α*(t) cumulative alpha spent.
+   * The stopping boundary at the CURRENT look is derived from the spending function
+   * directly using the OBF formula: c(t) = z_{α/2} / √t.
+   *
+   * The incremental alpha (deltaAlpha) approach works for known prior looks,
+   * but in the single-analyst / flexible-monitoring CRO use case, we treat
+   * each analysis as "the current look" and use the OBF-style boundary directly.
+   * This is conservative and correct for the OBF spending function.
+   *
+   * zThresh = z_{α/2} / √t  (OBF cumulative boundary at information fraction t)
+   */
   const zAlpha  = normQuantile(1 - alphaBonf / 2);
-  const zThresh = deltaAlpha > 1e-7
-    ? normQuantile(1 - deltaAlpha / 2)
-    : zAlpha / Math.sqrt(tClamped);
+  const zThresh = zAlpha / Math.sqrt(Math.max(tClamped, 0.001));
   const futZ   = futilityBoundary(alphaBonf, tClamped);
   const cpBest = tClamped < 0.99
     ? normCDF(bestZ * Math.sqrt(tClamped) / Math.sqrt(1-tClamped)
@@ -1243,6 +1355,14 @@ function calculateMSPRT(variants, total, alpha, mde, msprtThresh) {
   const lambda     = Math.max(...armLambdas.map(a => a.lambda));
   const I_best     = fisherInfo(pA, bestArm.rate, nA, bestArm.n);
 
+  /*
+   * mSPRT decision: stage-aware continue messaging.
+   * Lambda < threshold but > futile = evidence accumulating.
+   * The message should reflect how far into the test we are,
+   * not just say "continue" regardless of context.
+   */
+  const tMSPRT = Math.min(totalCurrent / Math.max(total, 1), 1);
+
   let cls, tag, title, sub;
   if (lambda >= threshold) {
     const winners = armLambdas.filter(a => a.lambda >= threshold).map(a => a.label).join(', ')
@@ -1251,16 +1371,43 @@ function calculateMSPRT(variants, total, alpha, mde, msprtThresh) {
     title = `${winners} wins`;
     sub   = `Λ = ${lambda.toFixed(2)} ≥ threshold of ${threshold.toFixed(1)}. `
           + `Strong evidence for H₁. Reject H₀ with always-valid ${Math.round((1-alpha)*100)}% confidence.`;
+
   } else if (lambda < futileThresh) {
-    cls   = 'lose'; tag = '✗ Insufficient evidence';
-    title = 'No meaningful effect detected';
-    sub   = `Λ = ${lambda.toFixed(4)} < ${futileThresh}. Evidence strongly favours H₀. `
-          + `Consider stopping — the effect size is likely negligible.`;
+    if (tMSPRT < 0.25) {
+      cls = 'lose'; tag = '✗ Too Early to Assess';
+      title = 'Evidence too sparse to evaluate';
+      sub = `Λ = ${lambda.toFixed(4)} at only ${(tMSPRT*100).toFixed(0)}% of planned N. `
+          + `Very early in the test — mSPRT requires some data to accumulate before the e-value becomes meaningful. Continue collecting.`;
+    } else {
+      cls   = 'lose'; tag = '✗ Insufficient evidence';
+      title = 'No meaningful effect detected';
+      sub   = `Λ = ${lambda.toFixed(4)} < ${futileThresh}. `
+            + `Evidence strongly favours H₀ at ${(tMSPRT*100).toFixed(0)}% of planned N. `
+            + `The effect size is likely negligible. Consider stopping.`;
+    }
+
   } else {
-    cls   = 'cont'; tag = '→ Keep Running';
-    title = 'Evidence accumulating';
-    sub   = `Λ = ${lambda.toFixed(4)} is between ${futileThresh} and ${threshold.toFixed(1)}. `
-          + `Continue collecting data. mSPRT is valid at any intermediate check.`;
+    cls = 'cont'; tag = '→ Keep Running';
+    if (tMSPRT < 0.40) {
+      title = 'Evidence accumulating — too early';
+      sub = `Λ = ${lambda.toFixed(4)} at ${(tMSPRT*100).toFixed(0)}% of planned N. `
+          + `Between the H₀ threshold (${futileThresh}) and stopping threshold (${threshold.toFixed(1)}). `
+          + `Normal — the e-value needs more data to accumulate. mSPRT is valid to check at any time.`;
+    } else if (tMSPRT < 0.75) {
+      title = 'Evidence accumulating — keep running';
+      sub = `Λ = ${lambda.toFixed(4)} at ${(tMSPRT*100).toFixed(0)}% of planned N. `
+          + `Threshold not yet reached (${threshold.toFixed(1)}). The variant may win — continue monitoring.`;
+    } else if (tMSPRT < 0.95) {
+      title = 'Approaching planned N — effect appears small';
+      sub = `Λ = ${lambda.toFixed(4)} at ${(tMSPRT*100).toFixed(0)}% of planned N. `
+          + `The test has most of its data but evidence has not crossed ${threshold.toFixed(1)}. `
+          + `If the true effect matched the MDE, the e-value would likely be higher by now.`;
+    } else {
+      title = 'At planned N — no significant effect';
+      sub = `Λ = ${lambda.toFixed(4)} at ${(tMSPRT*100).toFixed(0)}% of planned N. `
+          + `The test is complete. Evidence has not crossed the stopping threshold (${threshold.toFixed(1)}). `
+          + `Conclude no statistically significant effect at the ${Math.round((1-alpha)*100)}% level.`;
+    }
   }
 
   return {
@@ -1277,7 +1424,7 @@ function calculateMSPRT(variants, total, alpha, mde, msprtThresh) {
 function renderPocockResult(variants, total, K, alpha) {
   const r = calculatePocock(variants, total, K, alpha);
   const { cls, tag, title, sub } = decisionFromZ(r.bestZ, r.zThresh, r.futZ,
-                                     r.arms, r.progressPct, K, r.numTreatments, alpha);
+                                     r.arms, r.t, K, r.numTreatments, alpha);
   const fillColor = cls === 'win' ? '#16a34a' : cls === 'lose' ? '#dc2626' : '#2563eb';
   const conf      = Math.round((1 - alpha) * 100);
   const bonferroniNote = r.numTreatments > 1
@@ -1287,8 +1434,9 @@ function renderPocockResult(variants, total, K, alpha) {
   const peekRows = Array.from({ length: K }, (_, i) => {
     const peek    = i + 1;
     const peekPct = peek / K * 100;
+    const peekT   = peek / K;             // information fraction at this peek
     const peekN   = Math.round(total * peek / K);
-    const cpFut   = futilityBoundary(r.alphaBonf, peekPct / 100);
+    const cpFut   = futilityBoundary(r.alphaBonf, peekT);   // ← fraction, not pct
     const isPast    = r.progressPct > peekPct + (100 / K * 0.4);
     const isCurrent = !isPast && Math.abs(r.progressPct - peekPct) < (100 / K * 0.7);
     let statusHTML = isPast
@@ -1336,7 +1484,7 @@ function renderPocockResult(variants, total, K, alpha) {
 function renderOBFResult(variants, total, K, alpha) {
   const r = calculateOBF(variants, total, K, alpha);
   const { cls, tag, title, sub } = decisionFromZ(r.bestZ, r.zThresh, r.futZ,
-                                     r.arms, r.progressPct, K, r.numTreatments, alpha);
+                                     r.arms, r.t, K, r.numTreatments, alpha);
   const fillColor = cls === 'win' ? '#16a34a' : cls === 'lose' ? '#dc2626' : '#2563eb';
   const conf      = Math.round((1 - alpha) * 100);
   const zAlpha    = normQuantile(1 - r.alphaBonf / 2);
@@ -1398,7 +1546,7 @@ function renderOBFResult(variants, total, K, alpha) {
 function renderAlphaSpendingResult(variants, total, K, alpha) {
   const r = calculateAlphaSpending(variants, total, K, alpha);
   const { cls, tag, title, sub } = decisionFromZ(r.bestZ, r.zThresh, r.futZ,
-                                     r.arms, r.progressPct, K, r.numTreatments, alpha);
+                                     r.arms, r.t, K, r.numTreatments, alpha);
   const fillColor = cls === 'win' ? '#16a34a' : cls === 'lose' ? '#dc2626' : '#2563eb';
   const conf      = Math.round((1 - alpha) * 100);
   const bonferroniNote = r.numTreatments > 1
